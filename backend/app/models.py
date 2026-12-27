@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
@@ -15,6 +15,8 @@ class Batch(Base):
 
 class AIClassification(Base):
     __tablename__ = "ai_classifications"
+    __table_args__ = (CheckConstraint("predicted_defect_type IN ('Scratch','Dent','Paint Issue','Missing Component','No Defect')", name="ck_ai_defect_type"),
+                      CheckConstraint("confidence IS NULL OR (confidence >= 0 AND confidence <= 1)", name="ck_ai_confidence"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     image_ref: Mapped[str] = mapped_column(String(500))
     predicted_defect_type: Mapped[str] = mapped_column(String(40))
@@ -28,7 +30,12 @@ class AIClassification(Base):
 
 class Inspection(Base):
     __tablename__ = "inspections"
+    __table_args__ = (
+        CheckConstraint("final_defect_type IN ('Scratch','Dent','Paint Issue','Missing Component','No Defect')", name="ck_inspection_defect_type"),
+        CheckConstraint("version >= 1", name="ck_inspection_version"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    inspection_id: Mapped[str] = mapped_column(String(24), unique=True, index=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), index=True)
     classification_id: Mapped[int] = mapped_column(ForeignKey("ai_classifications.id"), unique=True)
     final_defect_type: Mapped[str] = mapped_column(String(40), index=True)
@@ -36,9 +43,11 @@ class Inspection(Base):
     comments: Mapped[str | None] = mapped_column(Text, nullable=True)
     inspector: Mapped[str] = mapped_column(String(120))
     inspector_user_id: Mapped[str] = mapped_column(String(20), default="L040223", index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     inspected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
     batch: Mapped[Batch] = relationship(back_populates="inspections")
     classification: Mapped[AIClassification] = relationship(back_populates="inspection", lazy="joined")
+    audit_events: Mapped[list["InspectionAudit"]] = relationship(back_populates="inspection", cascade="all, delete-orphan")
 
     @property
     def image_ref(self):
@@ -51,3 +60,16 @@ class Inspection(Base):
     @property
     def ai_confidence(self):
         return self.classification.confidence
+
+
+class InspectionAudit(Base):
+    __tablename__ = "inspection_audit"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    inspection_pk: Mapped[int] = mapped_column(ForeignKey("inspections.id", ondelete="CASCADE"), index=True)
+    actor_user_id: Mapped[str] = mapped_column(String(20), nullable=False)
+    action: Mapped[str] = mapped_column(String(30), nullable=False)
+    previous_defect_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    final_defect_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    comments: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    inspection: Mapped[Inspection] = relationship(back_populates="audit_events")

@@ -14,10 +14,31 @@ A full-stack take-home implementation for human-verified, AI-assisted manufactur
 - Seeded batches (`BATCH-001` to `BATCH-003`) with product and production-line metadata.
 - Quality Engineer and Production Supervisor demo roles. The API enforces the Quality Engineer restriction on uploads, classification, and inspection creation; changing or hiding a frontend control is not the security boundary.
 - Live webcam capture or image upload (JPEG/PNG/WebP, 8 MB max), image verification, and local image storage.
-- Vision classification through the OpenAI Responses API. The model output is parsed and constrained to `Scratch`, `Dent`, `Paint Issue`, `Missing Component`, or `No Defect`. Unsupported labels fall back to `No Defect` with a visible warning; malformed responses fail for retry.
+- Vision classification through the OpenAI Responses API. Model output is parsed and constrained to `Scratch`, `Dent`, `Paint Issue`, `Missing Component`, or `No Defect`. Unsupported categories and malformed responses are rejected; explicitly uncertain output is returned for human review instead of being silently treated as a successful clean classification.
 - Separate `ai_classifications` and `inspections` records linked by a foreign key. The AI prediction, model, confidence, image reference and inspector are persisted when classification succeeds; the inspection stores the human final decision. `was_overridden` is derived server-side, not trusted from the browser. A classification can be submitted only once and only by the inspector who requested it.
 - Filterable inspection list and dashboard KPIs. Defect rate = rejected / all inspections. AI acceptance rate = non-overridden / all inspections. Breakdown counts only rejected units by final defect category.
 - Pytest coverage for taxonomy parsing and KPI calculations.
+
+## Engineering hardening status
+
+This table tracks the production-practice work against the recommended priorities. “Implemented” describes the current demo code; it does not imply production authentication or deployment readiness.
+
+| Priority | Area | Current implementation | Status / limits |
+| --- | --- | --- | --- |
+| 1 | Data integrity and database constraints | Batch and classification existence and ownership are checked before save. AI prediction and human decision are stored separately. Defect taxonomy and confidence range have database check constraints on newly created tables. Inspection IDs are unique; each classification can be linked to only one inspection. | Implemented for fresh schemas. Existing SQLite databases receive additive columns and backfilled IDs, but SQLite check constraints are not retrofitted by the startup migration. Demo users are checked against an in-memory identity directory, not a users table. |
+| 2 | Transaction management and idempotency | Inspection and initial audit event commit together; database failures roll back. The unique classification foreign key prevents saving one classification twice, and the API returns `409` on a repeat. | Atomic save and duplicate protection implemented. There is no idempotency key or replay of the first successful response. Uploading/classifying the same image again creates a new classification and can create a separate inspection; image similarity is not used for deduplication. |
+| 3 | Concurrency control | Inspection decision updates include an expected version. A conditional database update increments the version; stale writes return `409` and tell the user to refresh and review. Decision audit events are written in the same transaction. | Backend endpoint implemented. The current UI does not expose editing existing inspection decisions. |
+| 4 | Edge-case handling | Uploads enforce JPEG/PNG/WebP, an 8 MB limit, non-empty content, and decoded format validation. Classification handles timeout, rate-limit, connection, malformed and unsupported model responses with controlled errors. Missing batch/classification and repeat submission are rejected. | Implemented for the covered request paths. AI calls remain synchronous and use a bounded timeout with one SDK retry. |
+| 5 | Backend integration and unit tests | Tests cover model-output parsing, KPI calculations, transactional inspection/audit creation, duplicate classification submission, and stale version updates. | Tests added, but must be run in an environment with `backend/requirements-dev.txt` installed. |
+| 6 | Frontend and end-to-end tests | The frontend has decision logic tests and its production build is verified. The UI prevents repeated clicks while a save is in progress and displays API errors. | Partial. No end-to-end workflow test or frontend API-failure/duplicate-submission test has been added. |
+| 7 | Logging, monitoring and CI/CD | Local pre-commit checks are documented and configured to run tests, lint and dependency audits. | Partial. Structured request logging, monitoring/metrics alerts, and a hosted CI pipeline are not implemented. |
+
+### Data and error behavior
+
+- Upload errors: `400` for an empty file, `413` when over the size limit, `415` for unsupported or mismatched formats, and `422` for corrupt image bytes.
+- Classification errors: `429` for provider rate limits, `504` for timeouts, `503` for provider connectivity or persistence availability, and `502` for other provider/classification failures. A provider failure does not create an AI classification or inspection.
+- Inspection errors: `404` for a missing batch, `classification`, or inspection; `403` when a classification belongs to another inspector; `409` for a repeated classification submission or stale version; and `503` for persistence failures.
+- Inspection and audit writes use one SQLAlchemy session transaction. A failed commit is rolled back, so the inspection and its corresponding audit event are not committed separately.
 
 ## Architecture
 
@@ -158,7 +179,7 @@ The hook runs backend tests, Ruff lint and formatting, `pip-audit`, frontend tes
 
 ## Vision model and cost
 
-Provider: OpenAI. Model: `gpt-6-luna`, configured through `OPENAI_MODEL`. It accepts image input and is designed for efficient, focused tasks. The app makes one synchronous model request per classification; the timeout is 30 seconds and one SDK retry is enabled. Provider errors are returned as a safe `502` message, leaving the uploaded photo available for retry. See the [GPT-6 Luna model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna), [image input guide](https://developers.openai.com/api/docs/guides/images-vision) and [current pricing](https://developers.openai.com/api/docs/pricing). Actual cost depends on image dimensions/detail and prompt/output tokens; record actual usage from the API usage dashboard rather than assuming a fixed per-image cost.
+Provider: OpenAI. Model: `gpt-6-luna`, configured through `OPENAI_MODEL`. It accepts image input and is designed for efficient, focused tasks. The app makes one synchronous model request per classification; the timeout is 30 seconds and one SDK retry is enabled. Provider timeouts, rate limits, connectivity failures, and other classification errors map to controlled `504`, `429`, `503`, and `502` responses respectively. A failed request does not persist a classification. See the [GPT-6 Luna model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna), [image input guide](https://developers.openai.com/api/docs/guides/images-vision) and [current pricing](https://developers.openai.com/api/docs/pricing). Actual cost depends on image dimensions/detail and prompt/output tokens; record actual usage from the API usage dashboard rather than assuming a fixed per-image cost.
 
 ## Model choice and architecture decisions
 
@@ -173,9 +194,9 @@ Pre-commit checks are wired through `.pre-commit-config.yaml` to the local `proj
 - Demo user profiles are hard-coded and `X-User-Id` is not authentication. It demonstrates server-side role checks but must be replaced with a verified identity provider in production.
 - Images are stored on the backend filesystem (a Docker volume in Compose), not object storage. A production system should use S3-compatible storage, signed URLs, retention controls and malware/content scanning.
 - The model confidence is a self-reported estimate, not a calibrated probability. It is optional and displayed as such.
-- Unsupported model labels map to `No Defect` as a safe taxonomy fallback, with a warning and mandatory human confirmation. Malformed output is rejected for retry. A production workflow could add a separate `Needs review` state rather than conflating fallback with a clean result.
+- Unsupported model labels are rejected rather than converted to `No Defect`; explicitly uncertain model output is surfaced with a warning for manual review. The taxonomy has no persisted `Needs review` category, so uncertain output uses `No Defect` as the response label with null confidence and a warning. The API does not persist an inspection until the engineer submits a decision.
 - No batch CRUD, pagination, deletion, full authentication, production deployment, or background job queue is included (outside the core time-boxed scope). Classification is synchronous; the UI shows a loading state.
-- SQLite is the default for quick setup. Use Compose for PostgreSQL. Schema creation is done with SQLAlchemy `create_all`; a production project should add Alembic migrations.
+- SQLite is the default for quick setup. Use Compose for PostgreSQL. Schema creation uses SQLAlchemy `create_all` plus small additive startup migrations for this demo; a production project should use Alembic migrations and apply database constraints to existing data as a managed migration.
 
 ## Git setup
 

@@ -15,11 +15,18 @@ def test_no_defect_alias():
     assert confidence == 0.9
 
 
-def test_unsupported_category_fails_closed():
-    defect, confidence, warning = normalize_prediction('{"predicted_defect_type":"Crack","confidence":0.8}')
+def test_unsupported_category_is_rejected_instead_of_saved_as_no_defect():
+    import pytest
+
+    with pytest.raises(ValueError, match="unsupported defect category"):
+        normalize_prediction('{"predicted_defect_type":"Crack","confidence":0.8}')
+
+
+def test_unrecognizable_product_is_marked_uncertain_for_human_review():
+    defect, confidence, warning = normalize_prediction('{"uncertain":true}')
     assert defect == DefectType.NO_DEFECT
     assert confidence is None
-    assert "unsupported" in warning
+    assert "Review the result manually" in warning
 
 
 def test_malformed_output_is_rejected_instead_of_being_treated_as_a_clean_product():
@@ -96,3 +103,70 @@ def test_engineer_write_dependency_allows_quality_engineer():
 
     user = {"role": "Quality Engineer", "name": "Priya Singh"}
     assert require_engineer(user) == user
+
+
+def test_inspection_creation_is_atomic_and_duplicate_classification_is_rejected():
+    import pytest
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
+    from app.database import Base
+    from app.main import create_inspection
+    from app.models import AIClassification, Batch
+    from app.schemas import InspectionCreate
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    user = {"user_id": "L040223", "name": "Priya Singh", "role": "Quality Engineer"}
+    with Session(engine) as db:
+        batch = Batch(batch_code="BATCH-TEST", product_name="Test product", production_line="Test line")
+        classification = AIClassification(image_ref="/uploads/test.jpg", predicted_defect_type="Dent",
+            confidence=0.83, model_name="test-model", inspector="Priya Singh", inspector_user_id="L040223")
+        db.add_all([batch, classification])
+        db.commit()
+        payload = InspectionCreate(batch_id=batch.id, classification_id=classification.id,
+            final_defect_type=DefectType.PAINT_ISSUE, comments="Human override")
+
+        saved = create_inspection(payload, db, user)
+        assert saved.inspection_id.startswith("INS-")
+        assert saved.ai_predicted_defect_type == "Dent"
+        assert saved.final_defect_type == "Paint Issue"
+        assert len(saved.audit_events) == 1
+
+        with pytest.raises(HTTPException) as error:
+            create_inspection(payload, db, user)
+        assert error.value.status_code == 409
+
+
+def test_optimistic_decision_update_rejects_stale_version():
+    import pytest
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
+    from app.database import Base
+    from app.main import create_inspection, update_inspection_decision
+    from app.models import AIClassification, Batch
+    from app.schemas import InspectionCreate, InspectionDecisionUpdate
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    user = {"user_id": "L040223", "name": "Priya Singh", "role": "Quality Engineer"}
+    with Session(engine) as db:
+        batch = Batch(batch_code="BATCH-LOCK", product_name="Test product", production_line="Test line")
+        classification = AIClassification(image_ref="/uploads/lock.jpg", predicted_defect_type="Dent",
+            confidence=0.83, model_name="test-model", inspector="Priya Singh", inspector_user_id="L040223")
+        db.add_all([batch, classification])
+        db.commit()
+        record = create_inspection(InspectionCreate(batch_id=batch.id, classification_id=classification.id,
+            final_defect_type=DefectType.DENT), db, user)
+
+        changed = update_inspection_decision(record.inspection_id,
+            InspectionDecisionUpdate(expected_version=1, final_defect_type=DefectType.PAINT_ISSUE), db, user)
+        assert changed.version == 2
+        assert changed.ai_predicted_defect_type == "Dent"
+        with pytest.raises(HTTPException) as error:
+            update_inspection_decision(record.inspection_id,
+                InspectionDecisionUpdate(expected_version=1, final_defect_type=DefectType.SCRATCH), db, user)
+        assert error.value.status_code == 409

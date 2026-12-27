@@ -27,6 +27,9 @@ def normalize_prediction(raw: str) -> tuple[DefectType, float | None, str | None
     # Product-family matching is deliberately not required: the exercise accepts
     # ordinary manufactured goods and household objects as test images.
 
+    if payload.get("uncertain") is True:
+        return DefectType.NO_DEFECT, None, "The image did not contain a clear recognizable product. Review the result manually."
+
     value = payload.get("predicted_defect_type")
     confidence = payload.get("confidence")
     if isinstance(value, str):
@@ -37,7 +40,7 @@ def normalize_prediction(raw: str) -> tuple[DefectType, float | None, str | None
     # Preserve the exercise's fixed defect taxonomy even though the model is free-form.
     # Unsupported categories fail closed to No Defect with a warning for human review.
     if value not in ALLOWED:
-        return DefectType.NO_DEFECT, None, "Model returned an unsupported category; defaulted to No Defect. Please inspect manually."
+        raise ValueError("Vision model returned an unsupported defect category; retry classification or review manually.")
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
         confidence = None
     return DefectType(value), float(confidence) if confidence is not None else None, None
@@ -69,9 +72,10 @@ def classify_image(path: Path) -> tuple[DefectType, float | None, str | None]:
                 "(or a comparable visible finish issue on non-painted materials); Missing Component "
                 "only when a required part is clearly expected from the visible context and is absent; "
                 "otherwise do not guess about hidden or unseen parts. No Defect means no clear "
-                "visible issue can be identified. If the image is ambiguous, choose the closest "
-                "visible category and use a conservative confidence score. Do not invent details. "
-                'Return only JSON: {"predicted_defect_type": "Dent", "confidence": 0.83}. '
+                "visible issue can be identified. If the image is ambiguous but a product is visible, choose the closest "
+                "visible category and use a conservative confidence score. If no recognizable physical product is visible, "
+                "return uncertain=true and do not claim a defect. Do not invent details. "
+                'Return only JSON: {"predicted_defect_type": "Dent", "confidence": 0.83, "uncertain": false}. '
                 "The product name or exact model is not required and must not be inferred from the photo."
             )},
             {"type": "input_image", "image_url": f"data:{mime};base64,{encoded}"}
