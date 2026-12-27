@@ -1,43 +1,59 @@
 from pathlib import Path
+import hashlib
+import time
 import uuid
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from prometheus_client import make_asgi_app
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 from app.ai_service import classify_image
 from app.config import settings
-from app.database import Base, SessionLocal, engine, get_db
+from app.database import SessionLocal, get_db
 from app.models import AIClassification, Batch, Inspection, InspectionAudit
 from app.metrics import calculate_metrics
 from app.schemas import BatchOut, ClassificationOut, DashboardOut, DefectType, InspectionCreate, InspectionDecisionUpdate, InspectionOut, UserOut
 from app.product_scope import FACTORY_NAME, SUPPORTED_PRODUCT_NAME, ProductScopeError
+from app.observability import (AI_CONFIDENCE, AI_ENDPOINT_REQUESTS, AI_MODEL_CALL_DURATION, AI_MODEL_CALLS, AI_REGISTRY,
+    REQUEST_ID_HEADER, logger, request_id_context, resolve_request_id)
 
-Base.metadata.create_all(bind=engine)
-
-# create_all does not add columns to an existing SQLite demo database.
-# Keep this small additive migration so previously generated local DBs continue to work.
-from sqlalchemy import inspect, text
-with engine.begin() as connection:
-    inspector_columns = {c["name"] for c in inspect(engine).get_columns("ai_classifications")}
-    if "inspector_user_id" not in inspector_columns:
-        connection.execute(text("ALTER TABLE ai_classifications ADD COLUMN inspector_user_id VARCHAR(20) NOT NULL DEFAULT 'L040223'"))
-    inspection_columns = {c["name"] for c in inspect(engine).get_columns("inspections")}
-    if "inspector_user_id" not in inspection_columns:
-        connection.execute(text("ALTER TABLE inspections ADD COLUMN inspector_user_id VARCHAR(20) NOT NULL DEFAULT 'L040223'"))
-    if "version" not in inspection_columns:
-        connection.execute(text("ALTER TABLE inspections ADD COLUMN version INTEGER NOT NULL DEFAULT 1"))
-    if "inspection_id" not in inspection_columns:
-        connection.execute(text("ALTER TABLE inspections ADD COLUMN inspection_id VARCHAR(24)"))
-        for row in connection.execute(text("SELECT id FROM inspections WHERE inspection_id IS NULL")):
-            connection.execute(text("UPDATE inspections SET inspection_id = :inspection_id WHERE id = :id"),
-                               {"inspection_id": f"INS-{row.id:05d}", "id": row.id})
-    connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_inspection_id ON inspections (inspection_id)"))
 Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 app = FastAPI(title=f"{FACTORY_NAME} — Quality Inspection AI", version="1.3.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_credentials=True,
+    allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Request-ID"])
+app.mount("/metrics", make_asgi_app(registry=AI_REGISTRY), name="metrics")
 app.mount("/uploads", StaticFiles(directory=settings.upload_dir), name="uploads")
+
+
+@app.middleware("http")
+async def observe_request(request: Request, call_next):
+    request_id = resolve_request_id(request.headers.get(REQUEST_ID_HEADER))
+    request.state.request_id = request_id
+    token = request_id_context.set(request_id)
+    started = time.perf_counter()
+    route = "unmatched"
+    try:
+        response = await call_next(request)
+    except Exception:
+        response = JSONResponse(status_code=500,
+            content={"detail": "Internal server error", "request_id": request_id})
+        logger.exception("request_failed", extra={"http_method": request.method, "http_route": route,
+            "http_status": 500, "duration_ms": round((time.perf_counter() - started) * 1000, 2)})
+    duration = time.perf_counter() - started
+    matched_route = request.scope.get("route")
+    if matched_route is not None:
+        route = getattr(matched_route, "path", route)
+    status = response.status_code
+    if route == "/api/classify":
+        AI_ENDPOINT_REQUESTS.labels(str(status)).inc()
+    response.headers[REQUEST_ID_HEADER] = request_id
+    logger.info("request_completed", extra={"http_method": request.method, "http_route": route,
+        "http_status": status, "duration_ms": round(duration * 1000, 2)})
+    request_id_context.reset(token)
+    return response
 
 
 # Demo identity directory. The client sends only an immutable employee ID;
@@ -153,8 +169,27 @@ def classify(image_ref: str, db: Session = Depends(get_db), user=Depends(require
     path = Path(settings.upload_dir) / Path(image_ref).name
     if not path.is_file():
         raise HTTPException(404, "Uploaded image not found")
+    image_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    existing = db.scalar(select(AIClassification).where(AIClassification.image_sha256 == image_sha256))
+    if existing is not None:
+        if existing.inspector_user_id != user["user_id"]:
+            raise HTTPException(409, "This image has already been classified by another inspector.")
+        if existing.inspection is not None:
+            raise HTTPException(409, f"This image was already inspected as {existing.inspection.inspection_id}.")
+        return ClassificationOut(classification_id=existing.id,
+            predicted_defect_type=DefectType(existing.predicted_defect_type), confidence=existing.confidence,
+            model=existing.model_name, warning=existing.warning)
     try:
-        defect, confidence, warning = classify_image(path)
+        model_started = time.perf_counter()
+        try:
+            defect, confidence, warning = classify_image(path)
+        except Exception:
+            AI_MODEL_CALLS.labels("failure", settings.openai_model).inc()
+            raise
+        else:
+            AI_MODEL_CALLS.labels("success", settings.openai_model).inc()
+        finally:
+            AI_MODEL_CALL_DURATION.labels(settings.openai_model).observe(time.perf_counter() - model_started)
     except ProductScopeError as exc:
         # Kept for compatibility with alternate classifiers; generic image intake normally accepts all products.
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -171,12 +206,25 @@ def classify(image_ref: str, db: Session = Depends(get_db), user=Depends(require
             raise HTTPException(503, "Vision service is temporarily unavailable.") from exc
         # Avoid leaking provider details or secrets to the browser.
         raise HTTPException(502, "Vision classification failed. Please retry or classify manually.") from exc
-    classification = AIClassification(image_ref=image_ref, predicted_defect_type=defect.value,
-        confidence=confidence, model_name=settings.openai_model, inspector=user["name"],
-        inspector_user_id=user["user_id"])
+    classification = AIClassification(image_ref=image_ref, image_sha256=image_sha256,
+        predicted_defect_type=defect.value, confidence=confidence, warning=warning,
+        model_name=settings.openai_model, inspector=user["name"], inspector_user_id=user["user_id"])
+    if confidence is not None:
+        AI_CONFIDENCE.labels(settings.openai_model).observe(confidence)
     db.add(classification)
     try:
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        # A concurrent request may have classified the same bytes after our initial lookup.
+        existing = db.scalar(select(AIClassification).where(AIClassification.image_sha256 == image_sha256))
+        if existing is not None and existing.inspector_user_id == user["user_id"] and existing.inspection is None:
+            return ClassificationOut(classification_id=existing.id,
+                predicted_defect_type=DefectType(existing.predicted_defect_type), confidence=existing.confidence,
+                model=existing.model_name, warning=existing.warning)
+        if existing is not None:
+            raise HTTPException(409, "This image was classified by another request. Refresh and review the existing result.")
+        raise HTTPException(503, "Could not persist AI classification. Please retry.")
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(503, "Could not persist AI classification. Please retry.") from exc

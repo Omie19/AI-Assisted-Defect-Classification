@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
@@ -16,11 +16,14 @@ class Batch(Base):
 class AIClassification(Base):
     __tablename__ = "ai_classifications"
     __table_args__ = (CheckConstraint("predicted_defect_type IN ('Scratch','Dent','Paint Issue','Missing Component','No Defect')", name="ck_ai_defect_type"),
-                      CheckConstraint("confidence IS NULL OR (confidence >= 0 AND confidence <= 1)", name="ck_ai_confidence"))
+                      CheckConstraint("confidence IS NULL OR (confidence >= 0 AND confidence <= 1)", name="ck_ai_confidence"),
+                      UniqueConstraint("image_sha256", name="uq_ai_classifications_image_sha256"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     image_ref: Mapped[str] = mapped_column(String(500))
+    image_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     predicted_defect_type: Mapped[str] = mapped_column(String(40))
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    warning: Mapped[str | None] = mapped_column(String(500), nullable=True)
     model_name: Mapped[str] = mapped_column(String(100))
     inspector: Mapped[str] = mapped_column(String(120))
     inspector_user_id: Mapped[str] = mapped_column(String(20), default="L040223", index=True)

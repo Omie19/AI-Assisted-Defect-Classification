@@ -6,3 +6,5 @@ pydantic-settings>=2.4,<3.0
 python-multipart>=0.0.9
 openai>=1.50,<3.0
 Pillow>=10.4
+prometheus-client>=0.20,<1.0
+alembic>=1.13,<2.0
